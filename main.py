@@ -1,256 +1,220 @@
 #!/usr/bin/env python3
-"""0/1 Knapsack Blitz -- fastest exact solver (Python 3.13, stdlib only).
+"""Adaptive exact 0/1 knapsack solver (Python 3.13, standard library only).
 
-Input (stdin):
+Input format (stdin):
     T
-    per case: N W, then N lines: weight value
-Output: one line per case, the maximum total value (exact optimum).
+    for each case: N W, followed by N lines "weight value"
+Output: one line per case, the exact maximum total value.
 
-Speed idea: never run one DP shape for every case.  Pick the cheapest
-exact method for the shape of *this* case, after cheap preprocessing:
+The solver never approximates.  For every case it first cleans the
+item list, then picks whichever exact method is cheapest for the
+shape of that particular case:
 
-  * zero-weight / non-positive-value / overweight items are filtered
-    first (zero-weight positive items are always taken);
-  * if everything fits, the answer is the plain sum;
-  * all weights equal  -> take the K highest values, K = W // w;
-  * all values equal   -> take the lightest items first (greedy is
-    optimal when every item is worth the same);
-  * N <= 34            -> meet-in-the-middle (2^(N/2) subsets, C-fast
-    binary search on the pruned Pareto frontier of the second half);
-  * total value small  -> value DP with Python big-int bitsets: dp[v]
-    is a bitmask of achievable weights for exact value v.  Shifts and
-    ORs run in C, so this beats a Python loop when sum(values) is
-    small even if W is moderately large;
-  * W small            -> classic weight DP, written as a list
-    comprehension over a slice (faster than an explicit Python loop);
-  * everything large   -> sparse Pareto DP: keep only non-dominated
-    (weight, value) states, merged and pruned per item.  The frontier
-    is often far smaller than W or sum(values).
-
-No approximation anywhere: every branch returns the exact optimum.
+  * cleaning: free zero-weight items are banked, worthless or
+    overweight items are dropped, and if everything left fits the
+    answer is just the sum;
+  * every weight the same: take the K most valuable items;
+  * every value the same: take the lightest items first;
+  * N * W small: dense weight DP;
+  * total value small: value DP with big-int bitsets;
+  * N <= 34 and nothing above is cheap: meet in the middle;
+  * otherwise: sparse Pareto-frontier DP.
 """
 
 import sys
 from bisect import bisect_right
 
 
-# ---------------------------------------------------------------- MITM
+def _clean(items, cap):
+    """Split items into (banked_value, usable_items).
 
-def _pruned_subsets(items, cap):
-    """All subset (weight, value) pairs of `items` within cap,
-    pruned to the Pareto frontier: sorted by weight, value strictly
-    increasing (any pair with weight >= and value <= a kept pair is
-    dominated and can never help)."""
-    subs = [(0, 0)]
-    for wt, val in items:
-        # Only extend subsets that still fit; this keeps the list
-        # much smaller than 2**len(items) on tight capacities.
-        # Snapshot list(subs): extending while iterating the same
-        # list would reuse this item many times in one step.
-        subs.extend(
-            (w + wt, v + val)
-            for w, v in list(subs)
-            if w + wt <= cap
-        )
-    subs.sort(key=lambda p: (p[0], -p[1]))
-    out = []
-    best_v = -1
-    for w, v in subs:
-        if v > best_v:
-            out.append((w, v))
-            best_v = v
-    return out
+    Zero-weight items with positive value are always taken, so they
+    are banked and removed.  Items that can never help -- value <= 0,
+    or heavier than the whole knapsack -- are dropped.
+    """
+    banked = 0
+    usable = []
+    for weight, value in items:
+        if weight <= 0:
+            if value > 0:
+                banked += value
+        elif value > 0 and weight <= cap:
+            usable.append((weight, value))
+    return banked, usable
 
 
-def _solve_mitm(items, cap):
-    n = len(items)
-    half = n // 2
-    left = _pruned_subsets(items[:half], cap)
-    right = _pruned_subsets(items[half:], cap)
-    r_weights = [w for w, _ in right]
-    r_values = [v for _, v in right]
-    best = 0
-    for w, v in left:
-        if w > cap:
-            continue
-        i = bisect_right(r_weights, cap - w) - 1
-        if i >= 0:
-            cand = v + r_values[i]
-            if cand > best:
-                best = cand
-    return best
+def _weight_dp(items, cap):
+    """Classic 0/1 DP over capacity.  best[w] = best value at weight w."""
+    best = [0] * (cap + 1)
+    for weight, value in items:
+        for w in range(cap, weight - 1, -1):
+            alt = best[w - weight] + value
+            if alt > best[w]:
+                best[w] = alt
+    return best[cap]
 
 
-# ------------------------------------------------- value DP (bitsets)
+def _value_bitset(items, cap, total_value):
+    """DP over value: reachable[w] is a bitmask of weights.
 
-def _solve_value_bitset(items, cap, total_value):
-    """dp[v] = bitmask; bit w is set iff weight w is achievable with
-    exact total value v.  One big-int shift+OR per (item, value)."""
-    mask = (1 << (cap + 1)) - 1
-    dp = [0] * (total_value + 1)
-    dp[0] = 1
-    cur = 0
-    for wt, val in items:
-        # Descending v so each item is used at most once.
-        for v in range(cur, -1, -1):
-            bits = dp[v]
-            if bits:
-                dp[v + val] |= (bits << wt) & mask
-        cur += val
+    table[v] is a bitmask whose bit w is set exactly when weight w
+    can be achieved with total value v.  One shift + OR per item per
+    value level, all in C-level big-int arithmetic.
+    """
+    limit_mask = (1 << (cap + 1)) - 1
+    table = [0] * (total_value + 1)
+    table[0] = 1
+    seen = 0
+    for weight, value in items:
+        for v in range(seen, -1, -1):
+            if table[v]:
+                table[v + value] |= (table[v] << weight) & limit_mask
+        seen += value
     for v in range(total_value, -1, -1):
-        if dp[v]:
+        if table[v]:
             return v
     return 0
 
 
-# --------------------------------------------------- weight DP (dense)
+def _frontier(items, cap):
+    """Pareto frontier of one half: (weight, value) pairs, sorted by
+    weight with strictly increasing value.  Any pair dominated by a
+    lighter-or-equal pair with at least as much value is discarded.
+    """
+    pairs = [(0, 0)]
+    for weight, value in items:
+        snapshot = list(pairs)
+        pairs.extend(
+            (w + weight, v + value)
+            for w, v in snapshot
+            if w + weight <= cap
+        )
+        # Prune after each item so the list stays small.
+        pairs.sort()
+        kept = []
+        top = -1
+        for w, v in pairs:
+            if v > top:
+                kept.append((w, v))
+                top = v
+        pairs = kept
+    return pairs
 
-def _solve_weight_dp(items, cap):
-    dp = [0] * (cap + 1)
-    for wt, val in items:
-        # RHS is fully built before assignment, so dp[w-wt] on the
-        # right is the pre-item row: a genuine 0/1 transition.
-        # List comprehension beats an explicit reversed for-loop.
-        dp[wt:] = [
-            x if x >= y + val else y + val
-            for x, y in zip(dp[wt:], dp)
-        ]
-    return dp[cap]
 
+def _meet_in_middle(items, cap):
+    """Exact meet-in-the-middle for moderate N and huge capacity."""
+    mid = len(items) // 2
+    left = _frontier(items[:mid], cap)
+    right = _frontier(items[mid:], cap)
+    right_weights = [w for w, _ in right]
+    right_values = [v for _, v in right]
+    best = 0
+    for w, v in left:
+        room = cap - w
+        if room < 0:
+            continue
+        idx = bisect_right(right_weights, room) - 1
+        if idx >= 0 and v + right_values[idx] > best:
+            best = v + right_values[idx]
+    return best
 
-# -------------------------------------------------- sparse Pareto DP
 
 def _solve_sparse(items, cap):
-    states = [(0, 0)]  # sorted by weight, values strictly increasing
-    for wt, val in items:
-        cand = [
-            (w + wt, v + val) for w, v in states if w + wt <= cap
-        ]
-        if not cand:
-            continue
-        # Merge the two weight-sorted lists, keeping the best value
-        # for any duplicated weight.
-        merged = []
-        i = j = 0
-        a, b = states, cand
-        la, lb = len(a), len(b)
-        while i < la and j < lb:
-            wa, wb = a[i][0], b[j][0]
-            if wa < wb:
-                merged.append(a[i])
-                i += 1
-            elif wb < wa:
-                merged.append(b[j])
-                j += 1
-            else:
-                merged.append(
-                    a[i] if a[i][1] >= b[j][1] else b[j]
-                )
-                i += 1
-                j += 1
-        if i < la:
-            merged.extend(a[i:])
-        if j < lb:
-            merged.extend(b[j:])
-        # Prune dominated states: scanning by ascending weight, a
-        # state survives only if its value beats every lighter one.
-        pruned = []
-        best_v = -1
-        for w, v in merged:
-            if v > best_v:
-                pruned.append((w, v))
-                best_v = v
-        states = pruned
-    return states[-1][1] if states else 0
+    """Sparse Pareto DP: keep only non-dominated (weight, value)
+    states.  Accepts raw items (cleaning is done inside) and returns
+    the exact optimum for the given capacity.
+    """
+    banked, usable = _clean(items, cap)
+    if not usable:
+        return banked
+    if sum(w for w, _ in usable) <= cap:
+        return banked + sum(v for _, v in usable)
+    states = [(0, 0)]
+    for weight, value in usable:
+        merged = {}
+        for w, v in states:
+            if v > merged.get(w, -1):
+                merged[w] = v
+            nw = w + weight
+            if nw <= cap and v + value > merged.get(nw, -1):
+                merged[nw] = v + value
+        ordered = sorted(merged.items())
+        states = []
+        top = -1
+        for w, v in ordered:
+            if v > top:
+                states.append((w, v))
+                top = v
+    return banked + (states[-1][1] if states else 0)
 
-
-# ------------------------------------------------------------ one case
 
 def solve_one(n, cap, items):
-    base = 0
-    kept = []
-    for wt, val in items:
-        if wt <= 0:
-            # Zero (or negative) weight, positive value: always take.
-            if val > 0:
-                base += val
-            continue
-        if val <= 0 or wt > cap:
-            continue
-        kept.append((wt, val))
-    if not kept:
-        return base
-    if cap < 0:
-        return base
+    """Exact optimum for one case: n items, capacity cap."""
+    banked, usable = _clean(items, cap)
+    if not usable or cap < 0:
+        return banked
+    total_weight = sum(w for w, _ in usable)
+    total_value = sum(v for _, v in usable)
+    if total_weight <= cap:
+        return banked + total_value
 
-    total_w = sum(w for w, _ in kept)
-    total_v = sum(v for _, v in kept)
-    if total_w <= cap:
-        return base + total_v
+    count = len(usable)
 
-    m = len(kept)
+    # Every weight identical: fill the knapsack with the best values.
+    first_weight = usable[0][0]
+    if all(w == first_weight for w, _ in usable):
+        slots = cap // first_weight
+        if slots >= count:
+            return banked + total_value
+        values = sorted((v for _, v in usable), reverse=True)
+        return banked + sum(values[:slots])
 
-    # All weights equal: value is maximised by the K best values.
-    first_w = kept[0][0]
-    if all(w == first_w for w, _ in kept):
-        k = cap // first_w
-        if k >= m:
-            return base + total_v
-        vals = sorted((v for _, v in kept), reverse=True)
-        return base + sum(vals[:k])
-
-    # All values equal: maximise the count, so take lightest first.
-    first_v = kept[0][1]
-    if all(v == first_v for _, v in kept):
-        w_sorted = sorted(w for w, _ in kept)
+    # Every value identical: maximise the item count, lightest first.
+    first_value = usable[0][1]
+    if all(v == first_value for _, v in usable):
         used = 0
-        cnt = 0
-        for w in w_sorted:
+        taken = 0
+        for w in sorted(w for w, _ in usable):
             if used + w > cap:
                 break
             used += w
-            cnt += 1
-        return base + cnt * first_v
+            taken += 1
+        return banked + taken * first_value
 
-    # Cheapest exact method first: a dense weight DP is far faster
-    # than MITM when N*W is small (e.g. N=30, W=500: ~1ms vs ~90ms),
-    # so MITM is reserved for the cases where no dense DP is cheap.
-    if cap <= 20000 and m * cap <= 200000:
-        return base + _solve_weight_dp(kept, cap)
-    if total_v <= 6000 and cap <= 100000:
-        return base + _solve_value_bitset(kept, cap, total_v)
-    if m <= 34:
-        return base + _solve_mitm(kept, cap)
-    if cap <= 20000 and m * cap <= 4000000:
-        return base + _solve_weight_dp(kept, cap)
-    return base + _solve_sparse(kept, cap)
+    # Cheapest exact route for this shape, in order.
+    if cap <= 20000 and count * cap <= 200000:
+        return banked + _weight_dp(usable, cap)
+    if total_value <= 6000 and cap <= 100000:
+        return banked + _value_bitset(usable, cap, total_value)
+    if count <= 34:
+        return banked + _meet_in_middle(usable, cap)
+    if cap <= 20000 and count * cap <= 4000000:
+        return banked + _weight_dp(usable, cap)
+    return banked + _solve_sparse(usable, cap)
 
-
-# ---------------------------------------------------------------- main
 
 def main():
-    data = list(map(int, sys.stdin.buffer.read().split()))
-    if not data:
+    numbers = list(map(int, sys.stdin.buffer.read().split()))
+    if not numbers:
         return
-    t = data[0]
+    cases = numbers[0]
     pos = 1
-    out = []
-    for _ in range(t):
-        if pos + 1 >= len(data):
+    answers = []
+    for _ in range(cases):
+        if pos + 1 >= len(numbers):
             break
-        n = data[pos]
-        cap = data[pos + 1]
+        n = numbers[pos]
+        cap = numbers[pos + 1]
         pos += 2
         items = []
         for _ in range(n):
-            if pos + 1 >= len(data):
+            if pos + 1 >= len(numbers):
                 break
-            items.append((data[pos], data[pos + 1]))
+            items.append((numbers[pos], numbers[pos + 1]))
             pos += 2
-        out.append(str(solve_one(n, cap, items)))
-    sys.stdout.write("\n".join(out))
-    if out:
-        sys.stdout.write("\n")
+        answers.append(str(solve_one(n, cap, items)))
+    if answers:
+        sys.stdout.write("\n".join(answers) + "\n")
 
 
 if __name__ == "__main__":
